@@ -162,32 +162,41 @@ CV folds are never combined.
 The local files in `experiments/` are still written and stay the source of truth;
 a Comet error only prints a warning and never stops training.
 
-One `train.py` call = one **group** (`--exp_name`, default: the output folder name):
+One `train.py` call = **one Comet experiment**, however many subjects and runs
+it trains. Its name is `--exp_name` (default: the output folder name), so in the
+Comet project table every row is one model/configuration.
 
-| Comet experiment | Contents |
+| Metric | Meaning |
 |---|---|
-| `<group>/S01/run_00`, ... | all parameters (`cli.*`, `train.*`, `model.*`, data/protocol), per-epoch curves (loss, acc, kappa, lr), `test_accuracy`, `test_kappa`, `test_acc_<class>`, confusion matrix, `metrics.json`, `history.csv`, `predictions.npz` (+ `best.pt`/`last.pt` with `--comet_log_ckpt`) |
-| `<group>/summary` | `mean_acc`, `std_acc`, `mean_kappa`, `std_kappa`, `S01_acc`, ..., `config.json`, `summary.json`, `results.csv`, data manifest |
+| `results/acc_mean`, `results/acc_std`, `results/kappa_mean`, `results/kappa_std` | headline, over subjects: the columns to compare models by |
+| `results/S01_acc`, `results/S01_kappa`, ... | final result per subject (ensemble of its runs, as in `summary.json`) |
+| `results/acc_by_subject`, `results/kappa_by_subject` | the same numbers with step = subject number: one "accuracy vs subject" chart |
+| `S01/train_loss`, `S01/val_loss`, `S01/val_acc`, `S01/val_kappa`, `S01/lr`, ... | per-epoch curves (`S01_r0`, `S01_r1`, ... when a subject has several runs) |
+| `S01/test_acc`, `S01/test_kappa`, `S01/epochs` | logged as soon as that run finishes |
 
-Every experiment is tagged with the model, protocol, `<K>cls`, data stage, subject
-and `--tags`. Comet also records the git commit, the **uncommitted diff**, the
-installed packages and the GPU automatically.
+Also logged: parameters `model.*`, `train.*`, `data.*`, `eval.*`; the data table
+`results_per_subject.csv` (acc, kappa, per-class accuracy, mean/std); a confusion
+matrix per subject and one for all subjects; `config.json`, `summary.json`,
+`results.csv` and the data manifest. Comet also records the git commit, the
+**uncommitted diff**, the installed packages and the GPU automatically. Results
+come from `summary.json`, so subjects trained in an earlier, interrupted call
+are included as well.
 
 ```bash
 pip install comet_ml
 comet login                    # once: paste the API key (saved to ~/.comet.config)
 
 python train.py --data_dir data/splits/cross_session_4cls --model eegnet \
-    --tracker comet --comet_project eeg-mi \
+    --tracker comet \
     --exp_name baseline_eegnet --tags baseline --note "EEGNet, default params"
 ```
 
 | Option | Meaning |
 |---|---|
 | `--tracker none\|comet` | default `$EEGPIPE_TRACKER`, else `none` |
-| `--exp_name` | group name (default: output folder name) |
+| `--exp_name` | experiment name (default: output folder name) |
 | `--tags`, `--note` | extra tags / free-text description |
-| `--comet_project`, `--comet_workspace` | default `$COMET_PROJECT_NAME` (else `eeg-mi`), `$COMET_WORKSPACE` |
+| `--comet_project`, `--comet_workspace` | default `$COMET_PROJECT_NAME` / `$COMET_WORKSPACE`, then `~/.comet.config`, else `triplebrancheegmodel` / `foxtold` ([project](https://www.comet.com/foxtold/triplebrancheegmodel)) |
 | `--comet_offline` | no network: writes `<out_dir>/comet_offline/*.zip`, send later with `comet upload <file>.zip` |
 | `--comet_log_ckpt` | also upload the checkpoints |
 
