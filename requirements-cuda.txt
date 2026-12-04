@@ -1,0 +1,13 @@
+# GPU install: the same packages as requirements.txt, but torch comes from the
+# PyTorch CUDA 12.8 index. Needed on Windows, where torch from PyPI is CPU-only
+# (on Linux the PyPI build already includes CUDA).
+#
+# Requires an NVIDIA driver that supports CUDA 12.8. For another CUDA version,
+# change "cu128" below (e.g. cu126); see https://pytorch.org/get-started/locally/
+#
+#   pip install -r requirements-cuda.txt
+#
+# If a CPU-only torch is already installed, pip keeps it; remove it first with
+#   pip uninstall torch
+--extra-index-url https://download.pytorch.org/whl/cu128
+-r requirements.txt

@@ -1,56 +1,65 @@
 # TBConformer
 
-Pipeline do klasyfikacji wyobrażenia ruchu (MI-EEG) na zbiorze BCI Competition IV 2a/2b
-z modelem TBConformer (Triple Branch Conformer). Kroki są niezależne: każdy czyta
-pliki zapisane przez poprzedni krok i zapisuje własne, więc każdy można uruchomić
-osobno, powtórzyć albo zastąpić innym.
+A pipeline for motor-imagery EEG (MI-EEG) classification on BCI Competition IV
+datasets 2a/2b, built around the TBConformer (Triple Branch Conformer) model. The
+steps are independent: each one reads the files written by the previous step and
+writes its own, so any step can be run on its own, repeated, or replaced.
 
 ```
 BCICompetitionIVGDF/*.gdf
-     ──preprocess.py──▶ data/preprocessed/2a/A01T.npz …        (1 plik / sesja)
-     ──split.py──────▶ data/splits/<protokół>_<n>cls/S01/run_00.npz  (1 plik / run)
-     ──augment.py────▶ data/splits/…_aug-z5-sr3/S01/run_00.npz       (ten sam format)
-     ──train.py──────▶ experiments/<nazwa>/S01/run_00/…  + results.csv, summary.json
-       summarize.py    (opcjonalnie: ponowne przeliczenie podsumowania)
+     ──preprocess.py──▶ data/preprocessed/2a/A01T.npz …              (1 file / session)
+     ──split.py──────▶ data/splits/<protocol>_<n>cls/S01/run_00.npz  (1 file / run)
+     ──augment.py────▶ data/splits/…_aug-z5-sr3/S01/run_00.npz       (same format)
+     ──train.py──────▶ experiments/<name>/S01/run_00/…  + results.csv, summary.json
+       summarize.py    (optional: rebuild the summary)
 ```
 
-`augment.py` można pominąć: `train.py` przyjmuje folder z `split.py` albo z `augment.py`.
+`augment.py` is optional: `train.py` accepts the output folder of either `split.py`
+or `augment.py`.
 
-## Instalacja
+## Installation
 
-Wymagany Python ≥ 3.10 (testowane na 3.11.9 z torch 2.11 + CUDA 12.8, numpy 2.3,
-scipy 1.17, scikit-learn 1.8, mne 1.12).
+Requires Python ≥ 3.10. Tested with Python 3.11.9, torch 2.11 + CUDA 12.8,
+numpy 2.3, scipy 1.17, scikit-learn 1.8 and mne 1.12.
 
 ```bash
 python -m venv .venv
-.venv\Scriptsctivate          # Linux/macOS: source .venv/bin/activate
-pip install -r requirements.txt
-# GPU: najpierw torch z właściwym CUDA, np.
-# pip install torch --index-url https://download.pytorch.org/whl/cu128
+.venv\Scripts\activate            # Linux/macOS: source .venv/bin/activate
+pip install -r requirements-cuda.txt   # NVIDIA GPU (torch built for CUDA 12.8)
+# or
+pip install -r requirements.txt        # CPU only, or Linux (PyPI torch already includes CUDA)
 ```
 
-Dane (oryginalne pliki `.gdf` z BCI Competition IV 2a i 2b oraz etykiety sesji E
-w `BCICompetitionIVGDF/labels/`) są w repozytorium. Inną lokalizację podaje się
-przez `preprocess.py --data_dir ... --labels_dir ...`.
+On Windows, `torch` from PyPI is CPU-only, so use `requirements-cuda.txt` there for
+GPU training. Check the result with
+`python -c "import torch; print(torch.__version__, torch.cuda.is_available())"`:
+the version should end in `+cu128` and the second value should be `True`. For another
+CUDA version, edit the index URL in `requirements-cuda.txt`.
 
-Wszystkie polecenia uruchamia się z katalogu głównego repozytorium.
+The data is included in `BCICompetitionIVGDF/`: the original `.gdf` files of
+BCI Competition IV 2a and 2b, plus the session-E true labels in
+`BCICompetitionIVGDF/labels/`. To read data from somewhere else, pass
+`preprocess.py --data_dir ... --labels_dir ...`.
 
-## Przykładowy trening
+Run all commands from the repository root.
+
+## Example training run
 
 ```bash
-python scripts/run_example.py               # S01, cross-session, 50 epok: ~1 min na GPU
+python scripts/run_example.py               # S01, cross-session, 50 epochs: ~1 min on a GPU
 python scripts/run_example.py --model eegnet
-python scripts/run_example.py --full        # 9 badanych, 500 epok
+python scripts/run_example.py --full        # all 9 subjects, 500 epochs
 ```
 
-[scripts/run_example.py](scripts/run_example.py) uruchamia po kolei
-`preprocess → split → augment → train` i przed każdym krokiem wypisuje pełne polecenie.
-Wyniki trafiają do `data/example/` i `experiments/example/`. Opcje: `--subjects`,
-`--protocol`, `--n_classes`, `--n_runs`, `--epochs`, `--model`, `--no_augment`.
+[scripts/run_example.py](scripts/run_example.py) runs
+`preprocess → split → augment → train` in order and prints the full command before
+each step. Output goes to `data/example/` and `experiments/example/`. Options:
+`--subjects`, `--protocol`, `--n_classes`, `--n_runs`, `--epochs`, `--model`,
+`--no_augment`, `--device`.
 
-## Szybki start
+## Quick start
 
-Domyślny eksperyment: cross-session T→E, 4 klasy, 9 badanych, TBConformer.
+The default experiment is cross-session T→E, 4 classes, 9 subjects, TBConformer:
 
 ```bash
 python preprocess.py
@@ -59,15 +68,17 @@ python augment.py --in_dir data/splits/cross_session_4cls
 python train.py --device cuda --data_dir data/splits/cross_session_4cls_aug-z5-sr3
 ```
 
-Inny przykład: protokół chronologiczny, 2 klasy, 2 runy.
+Another example uses the chronological protocol with 2 classes and 2 runs:
 
 ```bash
 python split.py   --protocol chronological --n_classes 2 --n_runs 2
 python augment.py --in_dir data/splits/chronological_2cls
-python train.py   --device cuda --data_dir data/splits/chronological_2cls_aug-z5-sr3     --branches spatial temporal frequency --no_ensemble
+python train.py   --device cuda --data_dir data/splits/chronological_2cls_aug-z5-sr3 \
+    --branches spatial temporal frequency --no_ensemble
 ```
 
-Szybki test działania środowiska (1 badany, kilka epok, bez augmentacji):
+To check that the environment works, run 1 subject for a few epochs without
+augmentation:
 
 ```bash
 python preprocess.py --subjects 1
@@ -75,101 +86,110 @@ python split.py --subjects 1 --out_dir data/splits/smoke
 python train.py --data_dir data/splits/smoke --epochs 3 --out_dir experiments/smoke
 ```
 
-Kroki 1–3 są deterministyczne i działają na CPU. Wystarczy je uruchomić raz, a potem
-można wiele razy trenować różne modele na tych samych danych.
+Steps 1–3 are deterministic and run on the CPU. Run them once, then train as many
+models as you like on the same data.
 
-## Format danych
+## Data format
 
-Wszystkie kroki zapisują nieskompresowane pliki `.npz`: same tablice NumPy oraz wpis
-`meta` w formacie JSON. Nic nie jest picklowane, więc pliki otwiera
-`np.load(..., allow_pickle=False)`. Do odczytu służy `eegpipe.io.load_npz(path) -> (arrays, meta)`.
+Every step writes uncompressed `.npz` files. Each file holds plain NumPy arrays plus a
+`meta` entry, which is a JSON string. Nothing is pickled, so the files open with
+`np.load(..., allow_pickle=False)`. In Python, read them with
+`eegpipe.io.load_npz(path) -> (arrays, meta)`.
 
-### 1. `preprocessed`: jeden plik na sesję (`A01T.npz`)
+### 1. `preprocessed`: one file per session (`A01T.npz`)
 
-| klucz      | typ / kształt              | znaczenie                                          |
-|------------|----------------------------|----------------------------------------------------|
-| `X`        | float32 `(n, C, 1000)`     | po band-pass 4–40 Hz → EA → normalizacji per-trial |
-| `y`        | int64 `(n,)`               | 0..3 = L/R/F/T, `-1` = etykieta nieznana           |
-| `artifact` | bool `(n,)`                | próba oznaczona w GDF eventem 1023                 |
-| `meta`     | JSON                       | dataset, subject, session, fs, ch_names, history   |
+| key        | dtype / shape              | meaning                                                  |
+|------------|----------------------------|----------------------------------------------------------|
+| `X`        | float32 `(n, C, 1000)`     | after 4–40 Hz band-pass → Euclidean Alignment → per-trial normalisation |
+| `y`        | int64 `(n,)`               | 0..3 = L/R/F/T, `-1` = label unknown                     |
+| `artifact` | bool `(n,)`                | trial marked with GDF event 1023 (expert-rejected)       |
+| `meta`     | JSON                       | dataset, subject, session, fs, ch_names, history         |
 
-Plik zawiera wszystkie klasy i wszystkie próby. Wybór klas i podział należą do kroku 2.
+The file keeps every class and every trial. Step 2 selects the classes and makes
+the split.
 
-### 2./3. `split` / `augmented`: jeden plik na badanego i run (`S01/run_00.npz`)
+### 2./3. `split` / `augmented`: one file per subject and run (`S01/run_00.npz`)
 
-| klucz                                      | znaczenie                                              |
-|--------------------------------------------|--------------------------------------------------------|
-| `X_train, y_train`                         | zbiór uczący (po `augment.py` powiększony)             |
-| `X_val, y_val`                             | early stopping, nigdy nie augmentowany                 |
-| `X_test, y_test`                           | zbiór testowy, nigdy nie augmentowany                  |
-| `id_train, id_val, id_test`                | id próby `"A01T:017"` (plik źródłowy : indeks); kopie mają sufiks `:zhang3`, `sr:L` |
-| `aug_kind` (tylko `augmented`)             | 0 = oryginał, 1 = Zhang, 2 = S&R                       |
-| `meta`                                     | protocol, n_classes, **seed**, train/test tag, `test_id` (hash zbioru testowego), history |
+| key                          | meaning                                                         |
+|------------------------------|-----------------------------------------------------------------|
+| `X_train, y_train`           | training set (larger after `augment.py`)                        |
+| `X_val, y_val`               | early-stopping set, never augmented                             |
+| `X_test, y_test`             | held-out test set, never augmented                              |
+| `id_train, id_val, id_test`  | trial id `"A01T:017"` (source file : index); augmented copies get a suffix such as `:zhang3` or `sr:L` |
+| `aug_kind` (`augmented` only)| 0 = original, 1 = Zhang, 2 = S&R                                |
+| `meta`                       | protocol, n_classes, **seed**, train/test tags, `test_id` (hash of the test set), history |
 
-Co oznacza „run”:
-- `cross_session`, `single_session`, `pooled_session`, `chronological`: `--n_runs` runów
-  korzysta z **tego samego** zbioru testowego. Różnią się seedem i wycinkiem walidacyjnym,
-  dlatego można je ensemblować.
-- `cv` oraz `single_session --n_folds K`: jeden run na fold.
+What a "run" means:
+- `cross_session`, `single_session`, `pooled_session`, `chronological`: all
+  `--n_runs` runs share **the same** test set and differ only in their seed and
+  validation slice, so they can be ensembled.
+- `cv` and `single_session --n_folds K`: one run per fold.
 
-Seed każdego runu ustala `split.py` i zapisuje go w `meta["seed"]`. `augment.py` i
-`train.py` używają tego samego seeda. Bez `--seed` losowany jest nowy seed, jak w
-oryginale, i on też trafia do `meta["seed"]`.
+`split.py` fixes the seed of every run and stores it in `meta["seed"]`. `augment.py`
+and `train.py` reuse that seed. Without `--seed`, a random seed is drawn for each run
+and recorded in `meta["seed"]` as well.
 
-`meta["history"]` to lista wpisów `{step, params, created}`. Każdy krok dopisuje swój
-wpis, więc z pliku da się odczytać, jak powstał.
+`meta["history"]` is a list of `{step, params, created}` records. Every step appends
+its own record, so each file shows how it was produced.
 
-### 4. Wyniki `train.py`: `experiments/<nazwa>/`
+### 4. `train.py` output: `experiments/<name>/`
 
 ```
-config.json                     argumenty CLI, TrainConfig, model_args, manifest danych
-S01/run_00/best.pt, last.pt     checkpointy
-S01/run_00/history.csv          epoch, lr, train/val loss, acc, kappa
+config.json                     CLI arguments, TrainConfig, model_args, data manifest
+S01/run_00/best.pt, last.pt     checkpoints
+S01/run_00/history.csv          epoch, lr, train/val loss, accuracy, kappa
 S01/run_00/predictions.npz      probs (n_test, K), y_true, y_pred, id_test
-S01/run_00/metrics.json         acc, kappa, per-class, confusion matrix, seed, model, pochodzenie danych
-results.csv                     ten sam układ co stary within_session_results.csv
-confusion_matrices.npz / .csv   jak wcześniej (s01_run0, s01_ensemble)
-summary.json                    mean/std acc i kappa, best-mean, per-subject
+S01/run_00/metrics.json         accuracy, kappa, per-class accuracy, confusion matrix, seed, model, data provenance
+results.csv                     per run + per-subject mean/std/best/ensemble + overall mean/std/best-mean
+confusion_matrices.npz / .csv   integer count matrices (keys s01_run0, s01_ensemble)
+summary.json                    mean/std accuracy and kappa, best-mean, per-subject results
 ```
 
-Run, który ma już `metrics.json`, jest pomijany. Dzięki temu można wznowić przerwany
-trening albo trenować badanych równolegle do jednego `--out_dir` (`--subjects 1 2`,
-`--subjects 3 4`, …) i na końcu uruchomić `summarize.py`. Flaga `--overwrite` wymusza
-ponowny trening.
+Runs that already have a `metrics.json` are skipped. This lets you resume an
+interrupted training, or train subjects in parallel into one `--out_dir`
+(`--subjects 1 2`, `--subjects 3 4`, …) and run `summarize.py` at the end. Pass
+`--overwrite` to retrain.
 
-Runy są ensemblowane (uśrednianie softmaxu) tylko wtedy, gdy mają ten sam `test_id`.
-Foldów CV nigdy się nie łączy.
+Runs are ensembled (softmax averaging) only when they share the same `test_id`.
+CV folds are never combined.
 
-## Własny model
+## Using your own model
 
-`--model` przyjmuje:
+`--model` accepts three forms:
 
-| forma                         | przykład                                      |
-|-------------------------------|-----------------------------------------------|
-| nazwa wbudowana               | `tbconformer` (domyślnie), `eegnet`, `shallowconvnet` |
-| moduł do zaimportowania       | `braindecode.models:EEGNetv4`                 |
-| plik `.py`                    | `moje_modele/net.py:MojaSiec`                 |
+| form                  | example                                               |
+|-----------------------|-------------------------------------------------------|
+| built-in name         | `tbconformer` (default), `eegnet`, `shallowconvnet`   |
+| importable module     | `braindecode.models:EEGNetv4`                         |
+| `.py` file            | `my_models/net.py:MyNet`                              |
 
-Wymagania wobec modelu: `nn.Module` z `forward(x)`, gdzie `x` ma kształt `(B, C, T)`,
-a wynik to logity `(B, n_classes)` bez softmaxu. Kształt danych jest przekazywany pod
-nazwami, które występują w sygnaturze konstruktora:
+The model must be an `nn.Module` whose `forward(x)` takes `x` of shape `(B, C, T)` and
+returns logits `(B, n_classes)` without a softmax. The data shape is passed under
+whichever names the constructor signature uses:
 `n_channels | n_chans | in_chans`, `n_times | input_window_samples`,
-`n_classes | n_outputs | num_classes`, `fs | sfreq`. Dlatego modele z braindecode
-działają bez adaptera. Pozostałe argumenty podaje się jako
-`--model_arg KLUCZ=WARTOŚĆ`. Opcję można powtarzać, wartości są parsowane jako
-liczby, bool, listy (`a,b`) lub napisy.
+`n_classes | n_outputs | num_classes`, `fs | sfreq`. This means braindecode models
+work without an adapter. Pass any other constructor argument as
+`--model_arg KEY=VALUE`. The option can be repeated, and values are parsed as
+numbers, booleans, lists (`a,b`) or strings.
 
-```powershell
+```bash
 python train.py --data_dir ... --model eegnet --model_arg F1=8 dropout=0.25
-python train.py --data_dir ... --model moje/net.py:MojaSiec --model_arg hidden=32
+python train.py --data_dir ... --model my_models/net.py:MyNet --model_arg hidden=32
 ```
 
-Model może opcjonalnie mieć atrybuty `aux_loss_weight` i `aux_logits`. Wtedy Trainer
-dolicza auxiliary loss, tak jak robi to TBConformer.
+A model can optionally expose `aux_loss_weight` and `aux_logits`. The Trainer then
+adds the auxiliary loss, as it does for TBConformer.
 
-## Odpowiedniki flag dawnego `train_within_session.py`
+The TBConformer code itself is in [eegpipe/models/tbconformer/](eegpipe/models/tbconformer/),
+and its default hyper-parameters are in `config.py` there. For `tbconformer`,
+`--model_arg` accepts every `TBConformerConfig` field, for example
+`--model_arg fusion_impl=gated use_csp_filter=true`. `--branches` is a shortcut for the
+three branch switches. Training fields (`lr`, `batch_size`, …) are rejected with a
+message to pass them to `train.py` directly.
 
-| stara flaga `train_within_session.py`                     | teraz                                   |
+## Mapping from the original single-script pipeline
+
+| `train_within_session.py` flag                            | now                                     |
 |-----------------------------------------------------------|-----------------------------------------|
 | `--dataset --data_dir --labels_dir`                       | `preprocess.py`                         |
 | `--no_bandpass --no_align --ea_clip --norm_mode`          | `preprocess.py`                         |
@@ -177,7 +197,7 @@ dolicza auxiliary loss, tak jak robi to TBConformer.
 | `--val_ratio --test_ratio --chrono_* --cv_* --n_folds --drop_artifacts` | `split.py`                |
 | `--zhang_factor --zhang_cutoff --sr_factor --sr_segments` | `augment.py`                            |
 | `--epochs --patience --lr --batch_size --monitor`         | `train.py`                              |
-| `--mixup_alpha --gauss_std` (augmentacja online)          | `train.py`                              |
+| `--mixup_alpha --gauss_std` (online augmentation)         | `train.py`                              |
 | `--tta --no_ensemble --device`                            | `train.py`                              |
 | `--ckpt_dir`                                              | `train.py --out_dir`                    |
 | `--branches`                                              | `train.py --branches`                   |
@@ -186,42 +206,47 @@ dolicza auxiliary loss, tak jak robi to TBConformer.
 | `--use_csp` / `--csp_dim N`                               | `--model_arg use_csp_filter=true` / `s_csp_dim=N` |
 | `--freq_transformer` / `--f_depth` / `--f_tokens`         | `--model_arg f_use_transformer=true` / `f_depth=` / `f_n_tokens=` |
 | `--aux_loss W` / `--branch_dropout P`                     | `--model_arg aux_loss_weight=W` / `branch_dropout=P` |
-| `--zhang_before_split`                                    | **usunięte** (celowo przeciekający eksperyment) |
+| `--zhang_before_split`                                    | **removed** (a deliberately leaky experiment) |
 
-Dla `tbconformer` `--model_arg` przyjmuje każde pole `TBConformerConfig`. Pola
-treningowe (`lr`, `batch_size`, …) są odrzucane z komunikatem, że należy je podać
-bezpośrednio do `train.py`.
+With the same `--seed`, this pipeline selects the same trials, produces the same
+augmented data and reaches the same results as the original script. This was checked
+on subject S01: the arrays are bit-identical and the accuracy matches. Per-epoch losses
+differ by about 1e-6, which is the same as the difference between two GPU runs of the
+original script.
 
-## Uwagi
+## Notes
 
-- **Miejsce na dysku.** Domyślna augmentacja (Zhang ×5, S&R ×3) powiększa zbiór uczący
-  około 24 razy: ~200 MB na run dla 2 klas chronological, ~0,5 GB na run dla 4 klas
-  cross-session. Folder `augmented` można usunąć po treningu, bo jest w pełni
-  odtwarzalny z `split` i seeda.
-- **RNG.** `augment.py` zapisuje stan RNG NumPy po augmentacji
-  (`meta["np_rng_after_augment"]`), a `train.py` go odtwarza. Losowania mixupu są wtedy
-  takie same jak w jednoprocesowym oryginale. `train.py --seed N` nadpisuje seed i
-  pomija ten krok.
-- Domyślnie EA używa `--ea_clip absolute`, jak oryginał (zob. notatkę o bugu w EA).
-  W ten sposób wcześniejsze wyniki da się odtworzyć.
+- **Disk space.** The default augmentation (Zhang ×5, S&R ×3) makes the training set
+  about 24 times larger: ~200 MB per run for 2-class chronological, ~0.5 GB per run for
+  4-class cross-session. You can delete the augmented folder after training, because
+  `augment.py` recreates it exactly from the split and its seed.
+- **RNG.** `augment.py` saves the NumPy RNG state after augmentation
+  (`meta["np_rng_after_augment"]`), and `train.py` restores it, so the mixup draws
+  match the original single-process script. `train.py --seed N` overrides the seed
+  and skips this restore.
+- **Euclidean Alignment.** EA defaults to `--ea_clip absolute`, as in the original
+  code, so that earlier results can be reproduced. With this setting the eigenvalue
+  floor is a fixed 1e-10. The GDF data is in volts, so this floor clips almost all
+  eigenvalues and EA does not actually whiten. `--ea_clip relative` makes EA behave
+  as defined.
 
-## Struktura
+## Repository layout
 
 ```
-preprocess.py  split.py  augment.py  train.py  summarize.py     # skrypty CLI
-scripts/run_example.py   przykładowy trening całego pipeline'u
+preprocess.py  split.py  augment.py  train.py  summarize.py     # CLI scripts
+scripts/run_example.py   example run of the whole pipeline
 eegpipe/
-  io.py             format .npz + meta, ścieżki
-  gdf.py            ekstrakcja epok z GDF (bez przetwarzania)
+  io.py             .npz + meta format, paths
+  gdf.py            epoch extraction from GDF (no processing)
   preprocessing.py  bandpass, euclidean_align, normalize_trials
-  splits.py         protokoły: foldy, wycinanie val
+  splits.py         protocols: folds, validation slicing
   augmentation.py   zhang_augment, segment_recombine, AddGaussianNoise
-  training.py       TrainConfig, Trainer (niezależny od modelu), predict_proba / TTA
+  training.py       TrainConfig, model-agnostic Trainer, predict_proba / TTA
   metrics.py, summary.py
   models/
     registry.py     --model / --model_arg → nn.Module
     eegnet.py, shallowconvnet.py
-    tbconformer/    model TBConformer + TBConformerConfig
-BCICompetitionIVGDF/  surowe dane: A0nT/E.gdf (2a), B0nrr{T,E}.gdf (2b), labels/*.mat
-data/, experiments/   tworzone przez skrypty (w .gitignore)
+    tbconformer/    TBConformer model + TBConformerConfig
+BCICompetitionIVGDF/  raw data: A0nT/E.gdf (2a), B0nrr{T,E}.gdf (2b), labels/*.mat
+data/, experiments/   created by the scripts (git-ignored)
 ```
