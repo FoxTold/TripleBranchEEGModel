@@ -156,6 +156,44 @@ interrupted training, or train subjects in parallel into one `--out_dir`
 Runs are ensembled (softmax averaging) only when they share the same `test_id`.
 CV folds are never combined.
 
+## Experiment tracking (Comet)
+
+`train.py --tracker comet` sends every experiment to [Comet](https://www.comet.com).
+The local files in `experiments/` are still written and stay the source of truth;
+a Comet error only prints a warning and never stops training.
+
+One `train.py` call = one **group** (`--exp_name`, default: the output folder name):
+
+| Comet experiment | Contents |
+|---|---|
+| `<group>/S01/run_00`, ... | all parameters (`cli.*`, `train.*`, `model.*`, data/protocol), per-epoch curves (loss, acc, kappa, lr), `test_accuracy`, `test_kappa`, `test_acc_<class>`, confusion matrix, `metrics.json`, `history.csv`, `predictions.npz` (+ `best.pt`/`last.pt` with `--comet_log_ckpt`) |
+| `<group>/summary` | `mean_acc`, `std_acc`, `mean_kappa`, `std_kappa`, `S01_acc`, ..., `config.json`, `summary.json`, `results.csv`, data manifest |
+
+Every experiment is tagged with the model, protocol, `<K>cls`, data stage, subject
+and `--tags`. Comet also records the git commit, the **uncommitted diff**, the
+installed packages and the GPU automatically.
+
+```bash
+pip install comet_ml
+comet login                    # once: paste the API key (saved to ~/.comet.config)
+
+python train.py --data_dir data/splits/cross_session_4cls --model eegnet \
+    --tracker comet --comet_project eeg-mi \
+    --exp_name baseline_eegnet --tags baseline --note "EEGNet, default params"
+```
+
+| Option | Meaning |
+|---|---|
+| `--tracker none\|comet` | default `$EEGPIPE_TRACKER`, else `none` |
+| `--exp_name` | group name (default: output folder name) |
+| `--tags`, `--note` | extra tags / free-text description |
+| `--comet_project`, `--comet_workspace` | default `$COMET_PROJECT_NAME` (else `eeg-mi`), `$COMET_WORKSPACE` |
+| `--comet_offline` | no network: writes `<out_dir>/comet_offline/*.zip`, send later with `comet upload <file>.zip` |
+| `--comet_log_ckpt` | also upload the checkpoints |
+
+`export EEGPIPE_TRACKER=comet` turns tracking on for every `train.py` call,
+including the ones made by `scripts/run_example.py`.
+
 ## Using your own model
 
 `--model` accepts three forms:
@@ -246,6 +284,7 @@ eegpipe/
   augmentation.py   zhang_augment, segment_recombine, AddGaussianNoise
   training.py       TrainConfig, model-agnostic Trainer, predict_proba / TTA
   metrics.py, summary.py
+  tracking.py       optional Comet experiment tracking (train.py --tracker comet)
   models/
     registry.py     --model / --model_arg → nn.Module
     eegnet.py, shallowconvnet.py
