@@ -1,0 +1,7 @@
+data/
+experiments/
+__pycache__/
+BCICompetitionIVGDF/
+
+*.gdf
+*.mat
