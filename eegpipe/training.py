@@ -76,8 +76,11 @@ def make_loader(X, y, batch_size, shuffle, transform=None) -> DataLoader:
 class Trainer:
     def __init__(self, cfg: TrainConfig, model: nn.Module, train_loader: DataLoader,
                  val_loader: DataLoader, device: str = "cpu",
-                 checkpoint_dir: str | Path = "checkpoints", log_every: int = 10):
+                 checkpoint_dir: str | Path = "checkpoints", log_every: int = 10,
+                 epoch_callback=None):
         self.cfg = cfg
+        # called as epoch_callback(history_row) after every epoch (e.g. tracking)
+        self.epoch_callback = epoch_callback
         self.model = model.to(device)
         self.train_loader = train_loader
         self.val_loader = val_loader
@@ -168,6 +171,8 @@ class Trainer:
                 "val_loss": va["loss"], "val_acc": va["accuracy"], "val_kap": va["kappa"],
             })
             self._best_kappa = max(self._best_kappa, va["kappa"])
+            if self.epoch_callback is not None:
+                self.epoch_callback(self.history[-1])
 
             score = va["loss"] if self._minimize else va["kappa"]
             improved = score < self._best_score if self._minimize else score > self._best_score

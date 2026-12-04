@@ -5,3 +5,9 @@ BCICompetitionIVGDF/
 
 *.gdf
 *.mat
+
+# Comet credentials / offline archives
+.comet.config
+comet_offline/
+
+.venv

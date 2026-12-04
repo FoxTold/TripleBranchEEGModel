@@ -24,6 +24,15 @@ tbconformer every TBConformerConfig field is accepted, e.g.
     --model_arg fusion_impl=gated --model_arg use_csp_filter=true
 --branches is a shortcut for tbconformer's branch toggles.
 
+Experiment tracking (optional, Comet — see eegpipe/tracking.py):
+    --tracker comet [--exp_name NAME] [--tags a b] [--note "what I test"]
+creates ONE Comet experiment per train.py call (all subjects/runs): per-epoch
+curves S01/val_kappa ..., per-subject results results/S01_acc ..., headline
+results/acc_mean, results/kappa_mean, a per-subject table and confusion
+matrices, plus params and git commit + diff. Default
+--tracker comes from $EEGPIPE_TRACKER (else "none"); the local files above are
+written either way.
+
 Example (= the old  train_within_session.py --protocol chronological
 --n_classes 2 --branches spatial temporal frequency --no_ensemble --n_runs 2):
     python train.py --device cuda \
@@ -34,16 +43,18 @@ Example (= the old  train_within_session.py --protocol chronological
 import argparse
 import csv
 import json
+import os
 from pathlib import Path
 
 import numpy as np
 import torch
 
 from eegpipe.augmentation import AddGaussianNoise
-from eegpipe.io import find_run_files, load_npz, write_json
+from eegpipe.io import CLASS_NAMES, find_run_files, load_npz, write_json
 from eegpipe.metrics import compute_metrics, print_confusion_matrix
 from eegpipe.models import build_model, parse_model_args
 from eegpipe.summary import summarize
+from eegpipe.tracking import Tracker, check_comet, run_prefix
 from eegpipe.training import (Trainer, TrainConfig, checkpoint_probs, make_loader,
                               set_seed)
 
@@ -98,6 +109,24 @@ def parse_args():
     g.add_argument("--seed", type=int, default=None,
                    help="override the per-run seed stored by split.py (run i -> seed+i)")
     g.add_argument("--log_every", type=int, default=10)
+
+    g = p.add_argument_group("experiment tracking")
+    g.add_argument("--tracker", default=os.environ.get("EEGPIPE_TRACKER", "none"),
+                   choices=["none", "comet"], help="default: $EEGPIPE_TRACKER or none")
+    g.add_argument("--exp_name", default=None,
+                   help="Comet experiment name (default: output folder name)")
+    g.add_argument("--tags", nargs="+", default=[], help="extra Comet tags")
+    g.add_argument("--note", default=None, help="free-text description of this experiment")
+    g.add_argument("--comet_project", default=os.environ.get("COMET_PROJECT_NAME"),
+                   help="default: $COMET_PROJECT_NAME, ~/.comet.config, else "
+                        "'triplebrancheegmodel'")
+    g.add_argument("--comet_workspace", default=os.environ.get("COMET_WORKSPACE"),
+                   help="default: $COMET_WORKSPACE, ~/.comet.config, else 'foxtold'")
+    g.add_argument("--comet_offline", action="store_true",
+                   help="write the experiment to <out_dir>/comet_offline/*.zip; "
+                        "send later with  comet upload <file>.zip")
+    g.add_argument("--comet_log_ckpt", action="store_true",
+                   help="also upload best.pt / last.pt (can be large)")
     return p.parse_args()
 
 
@@ -110,7 +139,10 @@ def model_spec_args(a) -> dict:
     return kw
 
 
-def train_run(a, path: Path, run_dir: Path, tcfg: TrainConfig, model_kwargs: dict) -> dict:
+def train_run(a, path: Path, run_dir: Path, tcfg: TrainConfig, model_kwargs: dict,
+              tracker: Tracker | None = None, prefix: str = "") -> dict:
+    """Train + test one run file; ``prefix`` (e.g. 'S01') names its Comet metrics."""
+    tracker = tracker or Tracker(enabled=False)
     arr, meta = load_npz(path)
     seed = meta["seed"] if a.seed is None else a.seed + meta["run"]
     set_seed(seed, deterministic=meta["deterministic"] if a.seed is None else True)
@@ -133,7 +165,8 @@ def train_run(a, path: Path, run_dir: Path, tcfg: TrainConfig, model_kwargs: dic
           f"seed={seed}  params={n_params:,}")
 
     trainer = Trainer(tcfg, model, train_loader, val_loader, device=a.device,
-                      checkpoint_dir=run_dir, log_every=a.log_every)
+                      checkpoint_dir=run_dir, log_every=a.log_every,
+                      epoch_callback=lambda row: tracker.log_epoch(prefix, row))
     trainer.run()
 
     probs = checkpoint_probs(trainer, arr["X_test"], a.eval_ckpt, tcfg.n_classes,
@@ -162,6 +195,11 @@ def train_run(a, path: Path, run_dir: Path, tcfg: TrainConfig, model_kwargs: dic
     }
     write_json(run_dir / "metrics.json", record)
 
+    tracker.log_run_result(prefix, record)
+    if a.comet_log_ckpt:
+        for ck in ("best.pt", "last.pt"):
+            tracker.log_model(f"{prefix}-{ck[:-3]}", run_dir / ck)
+
     del trainer, model
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
@@ -185,6 +223,8 @@ def main():
 
     model_tag = Path(a.model.split(":")[-1]).stem if ":" in a.model else a.model
     out = Path(a.out_dir or ROOT / "experiments" / f"{data_dir.name}__{model_tag}")
+    if a.tracker == "comet":
+        check_comet(a.comet_offline)
     # Fail fast on a bad --model / --model_arg before any training starts.
     build_model(a.model, meta0["n_channels"], meta0["n_times"], meta0["n_classes"],
                 meta0["fs"], model_kwargs)
@@ -204,7 +244,35 @@ def main():
     print(f"  Online   : mixup a={a.mixup_alpha}  gauss={a.gauss_std}  |  "
           f"eval={a.eval_ckpt} TTA={a.tta}  ensemble={not a.no_ensemble}")
     print(f"  Device   : {a.device}   ->  {out}")
+    exp_name = a.exp_name or out.name
+    if a.tracker != "none":
+        print(f"  Tracking : {a.tracker}  experiment={exp_name}"
+              + ("  (offline)" if a.comet_offline else ""))
     print("=" * 66)
+
+    tracker = Tracker(
+        enabled=a.tracker == "comet", name=exp_name,
+        project=a.comet_project, workspace=a.comet_workspace,
+        offline=a.comet_offline, offline_dir=out / "comet_offline", note=a.note,
+        tags=[model_tag, meta0.get("protocol"), f"{meta0['n_classes']}cls", meta0["stage"],
+              *[f"branch:{b}" for b in (a.branches or [])], *a.tags])
+    subjects = sorted({int(f.parent.name[1:]) for f in files})
+    tracker.log_params({"name": a.model, **model_kwargs}, prefix="model.")
+    tracker.log_params(tcfg.to_dict(), prefix="train.")
+    tracker.log_params({
+        "dir": a.data_dir, "protocol": meta0.get("protocol"),
+        "protocol_desc": meta0.get("protocol_desc"), "stage": meta0["stage"],
+        "n_classes": meta0["n_classes"], "subjects": subjects,
+        "n_run_files": len(files), "fs": meta0["fs"],
+        "n_channels": meta0["n_channels"], "n_times": meta0["n_times"],
+        "gauss_std": a.gauss_std}, prefix="data.")
+    tracker.log_params({"ckpt": a.eval_ckpt, "tta": a.tta, "ensemble": not a.no_ensemble},
+                       prefix="eval.")
+    tracker.log_params({"seed_override": a.seed, "device": a.device, "out_dir": str(out)})
+    tracker.log_asset(out / "config.json")
+    tracker.log_asset(data_dir / "manifest.json", "data_manifest.json")
+    runs_per_subject = {s: sum(int(f.parent.name[1:]) == s for f in files) for s in subjects}
+    n_params_logged = False
 
     for f in files:
         sid, rid = int(f.parent.name[1:]), int(f.stem.split("_")[1])
@@ -213,13 +281,28 @@ def main():
             print(f"\n  S{sid:02d} run {rid}: already trained, skipped")
             continue
         print(f"\n  -- S{sid:02d} run {rid} --")
-        r = train_run(a, f, run_dir, tcfg, model_kwargs)
+        try:
+            r = train_run(a, f, run_dir, tcfg, model_kwargs, tracker,
+                          prefix=run_prefix(sid, rid, runs_per_subject[sid] > 1))
+        except BaseException:
+            tracker.end()          # marks the Comet experiment as crashed/stopped
+            raise
+        if not n_params_logged:
+            tracker.log_params({"n_params": r["n_params"]}, prefix="model.")
+            n_params_logged = True
         print(f"     acc={r['accuracy']:.4f}  kappa={r['kappa']:.4f}  "
               f"per-class={[f'{v:.3f}' for v in r['per_class_accuracy']]}")
         print_confusion_matrix(np.array(r["confusion_matrix"]), title=f"S{sid:02d} run {rid}")
 
-    summarize(out, ensemble=not a.no_ensemble)
+    summary = summarize(out, ensemble=not a.no_ensemble)
 
+    if tracker.enabled:
+        tracker.log_final(out, summary, CLASS_NAMES[:meta0["n_classes"]])
+        for fname in ("summary.json", "results.csv", "confusion_matrices.csv"):
+            tracker.log_asset(out / fname)
+        if tracker.url:
+            print(f"\n  Comet: {tracker.url}")
+    tracker.end()
 
 if __name__ == "__main__":
     main()
