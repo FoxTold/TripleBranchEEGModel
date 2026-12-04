@@ -25,16 +25,19 @@ numpy 2.3, scipy 1.17, scikit-learn 1.8 and mne 1.12.
 ```bash
 python -m venv .venv
 .venv\Scripts\activate            # Linux/macOS: source .venv/bin/activate
-pip install -r requirements-cuda.txt   # NVIDIA GPU (torch built for CUDA 12.8)
-# or
-pip install -r requirements.txt        # CPU only, or Linux (PyPI torch already includes CUDA)
+# 1. PyTorch: pick the build for your machine at https://pytorch.org/get-started/locally/
+#    e.g. NVIDIA GPU with CUDA 12.8:
+pip install torch --index-url https://download.pytorch.org/whl/cu128
+# 2. everything else
+pip install -r requirements.txt
 ```
 
-On Windows, `torch` from PyPI is CPU-only, so use `requirements-cuda.txt` there for
-GPU training. Check the result with
+Install torch first, because a plain `pip install torch` from PyPI gives a
+**CPU-only** build on Windows (on Linux the PyPI build includes CUDA). If you skip
+step 1, step 2 installs that default build. Check the result with
 `python -c "import torch; print(torch.__version__, torch.cuda.is_available())"`:
-the version should end in `+cu128` and the second value should be `True`. For another
-CUDA version, edit the index URL in `requirements-cuda.txt`.
+for GPU training the version should end in `+cu…` and the second value should be
+`True`.
 
 The data is included in `BCICompetitionIVGDF/`: the original `.gdf` files of
 BCI Competition IV 2a and 2b, plus the session-E true labels in
