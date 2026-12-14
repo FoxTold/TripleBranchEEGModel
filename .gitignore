@@ -11,3 +11,4 @@ BCICompetitionIVGDF/
 comet_offline/
 
 .venv
+.claude/

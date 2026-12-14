@@ -2,6 +2,7 @@
 
 OFFLINE (augment.py, applied to the train split only, grows the file):
     zhang_augment       Zhang et al. 2021 noise substitution above `cutoff` Hz
+                        (original: 8th-order Butterworth HP @ 100 Hz, broadband)
     segment_recombine   Segmentation & Recombination (EEG-Conformer, Song 2023)
 
 ONLINE (train.py, applied per batch / per sample, nothing written to disk):
@@ -18,9 +19,28 @@ import torch
 from scipy.signal import butter, sosfiltfilt
 
 
+def zhang_noise_share(X: np.ndarray, fs: int = 250, cutoff: float = 100.0,
+                      order: int = 8) -> float:
+    """Fraction of total signal power carried by the Zhang 'noise' S_n.
+
+    ~0 means the swap is a no-op (e.g. 100 Hz cut-off on 4-40 Hz band-passed
+    data) and Zhang degenerates to plain duplication of the training set.
+    """
+    sos = butter(order, cutoff, btype="high", fs=fs, output="sos")
+    S_n = sosfiltfilt(sos, X.astype(np.float64), axis=-1)
+    return float((S_n ** 2).sum() / max(float((X.astype(np.float64) ** 2).sum()), 1e-30))
+
+
 def zhang_augment(X: np.ndarray, y: np.ndarray, factor: int = 5, fs: int = 250,
-                  cutoff: float = 30.0, order: int = 8):
+                  cutoff: float = 100.0, order: int = 8):
     """S_aug(i) = S_0(i) - S_n(i) + S_n(k), k != i; S_n = high-pass(>cutoff).
+
+    Defaults follow the original (Zhang, Kim & Eskandarian 2021, EEG-Inception,
+    Sec. 2.2): 8th-order Butterworth high-pass, cut-off 100 Hz, applied to
+    BROADBAND data (the paper does no band-pass). The filter is run zero-phase
+    (sosfiltfilt); the paper does not say, but S_clean + S_n == S_0 either way.
+    On data band-passed below `cutoff` the swapped noise is ~0 — check with
+    zhang_noise_share().
 
     Returns ``factor`` extra copies after the originals:
     [X, copy_1, ..., copy_factor], each copy in the same trial order.

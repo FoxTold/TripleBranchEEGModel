@@ -36,7 +36,7 @@ from pathlib import Path
 
 import numpy as np
 
-from eegpipe.augmentation import segment_recombine, zhang_augment
+from eegpipe.augmentation import segment_recombine, zhang_augment, zhang_noise_share
 from eegpipe.io import CLASS_NAMES, find_run_files, history_entry, load_npz, save_npz, write_json
 
 
@@ -47,9 +47,13 @@ def parse_args():
                    help="default: <in_dir>_aug-z<zhang_factor>-sr<sr_factor>")
     p.add_argument("--subjects", type=int, nargs="+", default=None)
     p.add_argument("--zhang_factor", type=int, default=5, help="Zhang copies per trial (0 = off)")
-    p.add_argument("--zhang_cutoff", type=float, default=30.0,
-                   help="high-pass cutoff (Hz) of the swapped noise band")
+    p.add_argument("--zhang_cutoff", type=float, default=100.0,
+                   help="high-pass cutoff (Hz) of the swapped noise band; 100 = original "
+                        "paper (needs broadband data: preprocess.py --no_bandpass)")
     p.add_argument("--zhang_order", type=int, default=8)
+    p.add_argument("--allow_empty_zhang", action="store_true",
+                   help="run Zhang even if the data were band-passed below --zhang_cutoff "
+                        "(the swap is then ~a no-op, i.e. plain duplication)")
     p.add_argument("--sr_factor", type=int, default=3, help="S&R copies per class (0 = off)")
     p.add_argument("--sr_segments", type=int, default=8)
     p.add_argument("--overwrite", action="store_true")
@@ -66,6 +70,8 @@ def augment_run(arr: dict, meta: dict, a) -> tuple[dict, dict]:
     n0 = len(y)
 
     if a.zhang_factor > 0:
+        meta["zhang_noise_share"] = zhang_noise_share(X, fs=meta["fs"], cutoff=a.zhang_cutoff,
+                                                      order=a.zhang_order)
         X, y = zhang_augment(X, y, factor=a.zhang_factor, fs=meta["fs"],
                              cutoff=a.zhang_cutoff, order=a.zhang_order)
         base = ids[:n0]
@@ -115,10 +121,22 @@ def main():
         if meta["stage"] != "split":
             raise SystemExit(f"{f}: stage '{meta['stage']}', expected 'split' "
                              f"(augmenting twice is not supported)")
+        if a.zhang_factor > 0:
+            bp = next((h["params"].get("bandpass") for h in meta["history"]
+                       if h["step"] == "preprocess"), None)
+            if bp and bp[1] <= a.zhang_cutoff and not a.allow_empty_zhang:
+                raise SystemExit(
+                    f"{f}: data band-passed {bp[0]:g}-{bp[1]:g} Hz but --zhang_cutoff is "
+                    f"{a.zhang_cutoff:g} Hz -> Zhang would swap ~nothing (plain duplication). "
+                    f"Preprocess with --no_bandpass, lower --zhang_cutoff, or pass "
+                    f"--allow_empty_zhang.")
         arr2, meta2 = augment_run(arr, meta, a)
         save_npz(dst, arr2, meta2)
+        share = (f"  Zhang noise = {100 * meta2['zhang_noise_share']:.2f}% of train power"
+                 if a.zhang_factor > 0 else "")
         print(f"  {f.parent.name}/{f.name}: train {len(arr['y_train'])} -> "
-              f"{len(arr2['y_train'])}  (val {len(arr['y_val'])}, test {len(arr['y_test'])} unchanged)")
+              f"{len(arr2['y_train'])}  (val {len(arr['y_val'])}, test {len(arr['y_test'])} "
+              f"unchanged){share}")
 
     src_manifest = in_dir / "manifest.json"
     if src_manifest.exists():

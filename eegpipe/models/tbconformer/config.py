@@ -150,12 +150,11 @@ class TBConformerConfig:
     lr_factor: float = 0.5
     mixup_alpha: float = 0.4
     zhang_augment_factor: int = 5
-    # Zhang noise-substitution cutoff (Hz). The paper uses 100 Hz for broadband
-    # data, but the pipeline band-passes to 4-40 Hz first, so a 100 Hz high-pass
-    # finds ~nothing and Zhang degenerates to plain duplication. 30 Hz swaps the
-    # upper (30-40 Hz, low MI-relevance) portion of the retained band while
-    # keeping mu (8-13) and core beta (13-30) intact -> real augmentation.
-    zhang_cutoff: float = 30.0
+    # Zhang noise-substitution cutoff (Hz). 100 Hz = original paper, valid only
+    # on broadband data (preprocess.py --no_bandpass). On 4-40 Hz band-passed
+    # data it swaps ~0% of the power; the old 30 Hz workaround swaps ~3% but,
+    # zero-phase, also ~23% of 28 Hz and ~4% of 25 Hz (high beta).
+    zhang_cutoff: float = 100.0
 
     # ── Derived helpers ───────────────────────────────────────────────────
     @property
