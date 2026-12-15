@@ -40,6 +40,7 @@ class TrainConfig:
     lr_patience: int = 25
     lr_factor: float = 0.5
     mixup_alpha: float = 0.4
+    min_epochs: int = 0                   # no early stop before this epoch
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -68,17 +69,67 @@ class EEGDataset(Dataset):
         return (self.transform(x) if self.transform is not None else x), self.y[i]
 
 
-def make_loader(X, y, batch_size, shuffle, transform=None) -> DataLoader:
+class DeviceLoader:
+    """Whole split resident on the device; batches are index gathers.
+
+    Replaces DataLoader(num_workers=0) without the per-sample __getitem__,
+    collate and host->device copy. It consumes the global CPU torch RNG exactly
+    like DataLoader + RandomSampler (one int64 draw for the iterator base seed,
+    then one for the sampler's generator, then randperm), so batch order — and
+    therefore results — are bit-identical to the DataLoader path.
+    """
+
+    def __init__(self, X: np.ndarray, y: np.ndarray, batch_size: int, shuffle: bool,
+                 device: str):
+        self.X = torch.from_numpy(X.astype(np.float32)).to(device)
+        self.y = torch.from_numpy(y.astype(np.int64)).to(device)
+        self.dataset = self.y                      # len(loader.dataset) == n
+        self.batch_size, self.shuffle = batch_size, shuffle
+
+    def __len__(self):
+        return (len(self.y) + self.batch_size - 1) // self.batch_size
+
+    def __iter__(self):
+        n = len(self.y)
+        torch.empty((), dtype=torch.int64).random_()          # DataLoader iterator base seed
+        if self.shuffle:
+            g = torch.Generator()
+            g.manual_seed(int(torch.empty((), dtype=torch.int64).random_().item()))
+            order = torch.randperm(n, generator=g).to(self.X.device)
+            for i in range(0, n, self.batch_size):
+                idx = order[i:i + self.batch_size]
+                yield self.X[idx], self.y[idx]
+        else:
+            for i in range(0, n, self.batch_size):
+                yield self.X[i:i + self.batch_size], self.y[i:i + self.batch_size]
+
+
+def make_loader(X, y, batch_size, shuffle, transform=None, device: str | None = None):
+    """DeviceLoader when possible; DataLoader when a per-sample CPU transform
+    (AddGaussianNoise) must reproduce its CPU RNG stream."""
+    if device is not None and transform is None:
+        return DeviceLoader(X, y, batch_size, shuffle, device)
     return DataLoader(EEGDataset(X, y, transform), batch_size=batch_size,
                       shuffle=shuffle, pin_memory=torch.cuda.is_available())
+
+
+def enable_fast_math() -> None:
+    """--fast: TF32 matmuls/convs + cuDNN autotuning (non-deterministic)."""
+    torch.backends.cuda.matmul.allow_tf32 = True
+    torch.backends.cudnn.allow_tf32 = True
+    torch.backends.cudnn.deterministic = False
+    torch.backends.cudnn.benchmark = True
 
 
 class Trainer:
     def __init__(self, cfg: TrainConfig, model: nn.Module, train_loader: DataLoader,
                  val_loader: DataLoader, device: str = "cpu",
                  checkpoint_dir: str | Path = "checkpoints", log_every: int = 10,
-                 epoch_callback=None):
+                 epoch_callback=None, amp: bool = False):
         self.cfg = cfg
+        # bf16 autocast (no GradScaler needed); off = exact fp32 behaviour
+        self.amp = bool(amp) and str(device).startswith("cuda")
+        self._best_state = None
         # called as epoch_callback(history_row) after every epoch (e.g. tracking)
         self.epoch_callback = epoch_callback
         self.model = model.to(device)
@@ -106,12 +157,14 @@ class Trainer:
 
     def _train_epoch(self):
         self.model.train()
-        total, preds_all, labels_all = 0.0, [], []
+        # accumulate on the device; one host sync per epoch instead of per batch
+        total, preds_all, labels_all = None, [], []
         alpha = self.cfg.mixup_alpha
         aux_w = float(getattr(self.model, "aux_loss_weight", 0.0) or 0.0)
 
         for x, y in self.train_loader:
-            x, y = x.to(self.device), y.to(self.device)
+            x = x.to(self.device, non_blocking=True)
+            y = y.to(self.device, non_blocking=True)
             self.optimizer.zero_grad(set_to_none=True)
             if alpha > 0:
                 lam = float(np.random.beta(alpha, alpha))
@@ -128,34 +181,43 @@ class Trainer:
                 def loss_fn(lg, _y=y):
                     return self.criterion(lg, _y)
 
-            logits = self.model(x_in)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp):
+                logits = self.model(x_in)
+            logits = logits.float()
             loss = loss_fn(logits)
             aux = getattr(self.model, "aux_logits", None)
             if aux and aux_w > 0:
-                loss = loss + aux_w * sum(loss_fn(a) for a in aux) / len(aux)
+                loss = loss + aux_w * sum(loss_fn(a.float()) for a in aux) / len(aux)
 
             loss.backward()
             torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.cfg.grad_clip)
             self.optimizer.step()
 
-            total += loss.item() * len(y)
-            preds_all.append(logits.argmax(1).cpu().numpy())
-            labels_all.append(y.cpu().numpy())
-        return (total / len(self.train_loader.dataset),
-                np.concatenate(preds_all), np.concatenate(labels_all))
+            # same float64 sum of float32 losses as `total += loss.item() * len(y)`
+            bl = loss.detach().double() * len(y)
+            total = bl if total is None else total + bl
+            preds_all.append(logits.detach().argmax(1))
+            labels_all.append(y)
+        return (float(total) / len(self.train_loader.dataset),
+                torch.cat(preds_all).cpu().numpy(), torch.cat(labels_all).cpu().numpy())
 
     @torch.no_grad()
     def validate(self) -> dict:
         self.model.eval()
-        total, preds_all, labels_all = 0.0, [], []
+        total, preds_all, labels_all = None, [], []
         for x, y in self.val_loader:
-            x, y = x.to(self.device), y.to(self.device)
-            logits = self.model(x)
-            total += self.criterion(logits, y).item() * len(y)
-            preds_all.append(logits.argmax(1).cpu().numpy())
-            labels_all.append(y.cpu().numpy())
-        m = compute_metrics(np.concatenate(labels_all), np.concatenate(preds_all))
-        return {"loss": total / len(self.val_loader.dataset), **m}
+            x = x.to(self.device, non_blocking=True)
+            y = y.to(self.device, non_blocking=True)
+            with torch.autocast("cuda", dtype=torch.bfloat16, enabled=self.amp):
+                logits = self.model(x)
+            logits = logits.float()
+            bl = self.criterion(logits, y).double() * len(y)
+            total = bl if total is None else total + bl
+            preds_all.append(logits.argmax(1))
+            labels_all.append(y)
+        m = compute_metrics(torch.cat(labels_all).cpu().numpy(),
+                            torch.cat(preds_all).cpu().numpy())
+        return {"loss": float(total) / len(self.val_loader.dataset), **m}
 
     def run(self) -> list[dict]:
         n_epochs = self.cfg.n_epochs
@@ -178,7 +240,8 @@ class Trainer:
             improved = score < self._best_score if self._minimize else score > self._best_score
             if improved:
                 self._best_score, self._patience = score, 0
-                self.save_checkpoint("best.pt")
+                # snapshot in (GPU) memory; written to disk once, after training
+                self._best_state = self._snapshot()
             else:
                 self._patience += 1
 
@@ -187,13 +250,28 @@ class Trainer:
                       f"acc={tr['accuracy']:.3f} | val loss={va['loss']:.4f} "
                       f"acc={va['accuracy']:.3f} kappa={va['kappa']:.3f}")
 
-            if self._patience >= self.cfg.early_stop_patience:
+            if (self._patience >= self.cfg.early_stop_patience
+                    and epoch >= self.cfg.min_epochs):
                 self.stopped_epoch = epoch
                 print(f"Early stopping at epoch {epoch} (monitor={self.monitor}, "
                       f"best={self._best_score:.4f}, best val kappa={self._best_kappa:.4f}).")
                 break
+        if self._best_state is not None:
+            torch.save(self._best_state, self.checkpoint_dir / "best.pt")
+            self._best_state = None
         self.save_checkpoint("last.pt")
         return self.history
+
+    def _snapshot(self) -> dict:
+        """Deep copy of what save_checkpoint() would write at this moment."""
+        import copy
+        clone = lambda sd: {k: (v.detach().clone() if torch.is_tensor(v) else copy.deepcopy(v))
+                            for k, v in sd.items()}
+        return {"model_state": clone(self.model.state_dict()),
+                "optimizer_state": copy.deepcopy(self.optimizer.state_dict()),
+                "scheduler_state": copy.deepcopy(self.scheduler.state_dict()),
+                "history": copy.deepcopy(self.history),
+                "best_kappa": self._best_kappa}
 
     def save_checkpoint(self, name: str) -> None:
         torch.save({"model_state": self.model.state_dict(),

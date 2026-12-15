@@ -17,13 +17,14 @@ def bandpass(X: np.ndarray, lo: float, hi: float, fs: float, order: int = 4) -> 
     return sosfiltfilt(sos, X, axis=-1).astype(np.float32)
 
 
-def euclidean_align(X: np.ndarray, eig_clip: str = "absolute") -> np.ndarray:
+def euclidean_align(X: np.ndarray, eig_clip: str = "relative") -> np.ndarray:
     """Whiten one session by R^{-1/2}, R = mean trial covariance.
 
-    eig_clip="absolute" floors eigenvalues at 1e-10 — the original behaviour.
-    On volt-scale GDF data that floor swallows ~21/22 eigenvalues, so EA does
-    NOT whiten; it is kept as the default only so earlier results reproduce.
-    eig_clip="relative" (1e-12 * max eigenvalue) makes EA behave as defined.
+    eig_clip="relative" (default, 1e-12 * max eigenvalue) makes EA behave as
+    defined. eig_clip="absolute" floors eigenvalues at 1e-10 — the old
+    behaviour: on volt-scale GDF data (eigenvalues ~1e-13..1e-9) that floor
+    swallows 21/22 eigenvalues, so EA does NOT whiten. Kept only so runs made
+    before the fix (e.g. data/pre, cs4_aug) can be reproduced.
     """
     n, C, T = X.shape
     R = np.zeros((C, C), dtype=np.float64)
@@ -60,7 +61,7 @@ def normalize_trials(X: np.ndarray, mode: str = "global") -> np.ndarray:
 
 def preprocess(X: np.ndarray, fs: float, bandpass_lo: float | None = 4.0,
                bandpass_hi: float | None = 40.0, align: bool = True,
-               ea_clip: str = "absolute", norm_mode: str = "global") -> np.ndarray:
+               ea_clip: str = "relative", norm_mode: str = "global") -> np.ndarray:
     """The full chain, in the original order."""
     if bandpass_lo is not None:
         X = bandpass(X, bandpass_lo, bandpass_hi, fs)

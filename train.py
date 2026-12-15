@@ -42,6 +42,7 @@ Example (= the old  train_within_session.py --protocol chronological
 
 import argparse
 import csv
+import dataclasses
 import json
 import os
 from pathlib import Path
@@ -55,8 +56,8 @@ from eegpipe.metrics import compute_metrics, print_confusion_matrix
 from eegpipe.models import build_model, parse_model_args
 from eegpipe.summary import summarize
 from eegpipe.tracking import Tracker, check_comet, run_prefix
-from eegpipe.training import (Trainer, TrainConfig, checkpoint_probs, make_loader,
-                              set_seed)
+from eegpipe.training import (Trainer, TrainConfig, checkpoint_probs, enable_fast_math,
+                              make_loader, set_seed)
 
 ROOT = Path(__file__).resolve().parent
 
@@ -92,6 +93,16 @@ def parse_args():
     g.add_argument("--lr_patience", type=int, default=d.lr_patience)
     g.add_argument("--lr_factor", type=float, default=d.lr_factor)
     g.add_argument("--monitor", default=d.monitor_metric, choices=["val_loss", "val_kappa"])
+    g.add_argument("--max_steps", type=int, default=None,
+                   help="budget in optimizer steps instead of --epochs (converted per run "
+                        "with that run's steps/epoch, so small and augmented train sets get "
+                        "the same number of updates)")
+    g.add_argument("--patience_steps", type=int, default=None,
+                   help="early-stop patience in optimizer steps instead of --patience")
+    g.add_argument("--lr_patience_steps", type=int, default=None,
+                   help="ReduceLROnPlateau patience in optimizer steps instead of --lr_patience")
+    g.add_argument("--min_steps", type=int, default=0,
+                   help="never early-stop before this many optimizer steps")
 
     g = p.add_argument_group("online augmentation (train batches only)")
     g.add_argument("--mixup_alpha", type=float, default=d.mixup_alpha, help="0 = off")
@@ -109,6 +120,14 @@ def parse_args():
     g.add_argument("--seed", type=int, default=None,
                    help="override the per-run seed stored by split.py (run i -> seed+i)")
     g.add_argument("--log_every", type=int, default=10)
+    g.add_argument("--fast", action="store_true",
+                   help="TF32 + cuDNN benchmark (non-deterministic; results no longer "
+                        "bit-identical)")
+    g.add_argument("--amp", action="store_true",
+                   help="bf16 autocast: big win for conv-heavy nets (EEGInceptionMI ~3x), "
+                        "none for TBConformer; changes numerics")
+    g.add_argument("--cpu_loader", action="store_true",
+                   help="use the torch DataLoader instead of keeping the data on the device")
 
     g = p.add_argument_group("experiment tracking")
     g.add_argument("--tracker", default=os.environ.get("EEGPIPE_TRACKER", "none"),
@@ -139,6 +158,28 @@ def model_spec_args(a) -> dict:
     return kw
 
 
+def steps_to_epochs(a, tcfg: TrainConfig, steps_per_epoch: int) -> tuple[TrainConfig, int]:
+    """Turn the optional *_steps budgets into epoch counts for this run.
+
+    Patience counted in epochs gives a 244-trial train set (1 step/epoch at
+    batch 256) ~30 updates before early stopping, but the x24 augmented set
+    ~700 — so 'augmentation gain' partly measures longer training. Step
+    budgets give every variant the same number of updates.
+    """
+    spe = max(1, steps_per_epoch)
+    ceil = lambda s: max(1, -(-s // spe))
+    kw = {}
+    if a.max_steps is not None:
+        kw["n_epochs"] = ceil(a.max_steps)
+    if a.patience_steps is not None:
+        kw["early_stop_patience"] = ceil(a.patience_steps)
+    if a.lr_patience_steps is not None:
+        kw["lr_patience"] = ceil(a.lr_patience_steps)
+    if a.min_steps:
+        kw["min_epochs"] = ceil(a.min_steps)
+    return (dataclasses.replace(tcfg, **kw) if kw else tcfg), spe
+
+
 def train_run(a, path: Path, run_dir: Path, tcfg: TrainConfig, model_kwargs: dict,
               tracker: Tracker | None = None, prefix: str = "") -> dict:
     """Train + test one run file; ``prefix`` (e.g. 'S01') names its Comet metrics."""
@@ -153,9 +194,17 @@ def train_run(a, path: Path, run_dir: Path, tcfg: TrainConfig, model_kwargs: dic
         np.random.set_state(("MT19937", np.array(st["keys"], dtype=np.uint32), st["pos"],
                              st["has_gauss"], st["cached_gaussian"]))
 
+    if a.fast:
+        enable_fast_math()
     transform = AddGaussianNoise(a.gauss_std) if a.gauss_std > 0 else None
-    train_loader = make_loader(arr["X_train"], arr["y_train"], tcfg.batch_size, True, transform)
-    val_loader = make_loader(arr["X_val"], arr["y_val"], tcfg.batch_size, False)
+    dev = None if a.cpu_loader else a.device
+    train_loader = make_loader(arr["X_train"], arr["y_train"], tcfg.batch_size, True, transform,
+                               device=dev)
+    val_loader = make_loader(arr["X_val"], arr["y_val"], tcfg.batch_size, False, device=dev)
+    tcfg, spe = steps_to_epochs(a, tcfg, len(train_loader))
+    print(f"     steps/epoch={spe}  max_epochs={tcfg.n_epochs} (= {spe * tcfg.n_epochs} steps)  "
+          f"patience={tcfg.early_stop_patience} ep  lr_patience={tcfg.lr_patience} ep  "
+          f"min_epochs={tcfg.min_epochs}")
 
     model = build_model(a.model, n_channels=meta["n_channels"], n_times=meta["n_times"],
                         n_classes=meta["n_classes"], fs=meta["fs"], model_args=model_kwargs)
@@ -166,7 +215,8 @@ def train_run(a, path: Path, run_dir: Path, tcfg: TrainConfig, model_kwargs: dic
 
     trainer = Trainer(tcfg, model, train_loader, val_loader, device=a.device,
                       checkpoint_dir=run_dir, log_every=a.log_every,
-                      epoch_callback=lambda row: tracker.log_epoch(prefix, row))
+                      epoch_callback=lambda row: tracker.log_epoch(prefix, row),
+                      amp=a.amp)
     trainer.run()
 
     probs = checkpoint_probs(trainer, arr["X_test"], a.eval_ckpt, tcfg.n_classes,
@@ -189,6 +239,8 @@ def train_run(a, path: Path, run_dir: Path, tcfg: TrainConfig, model_kwargs: dic
         "per_class_accuracy": m["per_class_accuracy"],
         "confusion_matrix": m["confusion_matrix"].tolist(),
         "epochs_trained": len(trainer.history), "early_stopped": trainer.stopped_epoch is not None,
+        "steps_per_epoch": spe, "steps_trained": spe * len(trainer.history),
+        "run_train_config": tcfg.to_dict(),
         "n_params": n_params, "model": a.model, "model_args": model_kwargs,
         "eval_ckpt": a.eval_ckpt, "tta": a.tta,
         "data_file": str(path), "data_stage": meta["stage"], "data_history": meta["history"],
@@ -239,10 +291,27 @@ def main():
     print(f"  Protocol : {meta0['protocol_desc']}  |  {meta0['n_classes']} classes")
     print(f"  Data     : {data_dir}  ({meta0['stage']}, {len(files)} run file(s))")
     print(f"  Model    : {a.model}  {model_kwargs or ''}")
-    print(f"  Train    : epochs={a.epochs} patience={a.patience} batch={a.batch_size} "
-          f"lr={a.lr} monitor={a.monitor}")
+    step_mode = any(v is not None for v in (a.max_steps, a.patience_steps, a.lr_patience_steps))
+    budget = (f"max_steps={a.max_steps} patience_steps={a.patience_steps} "
+              f"lr_patience_steps={a.lr_patience_steps} min_steps={a.min_steps}  "
+              f"(converted to epochs per run)" if step_mode or a.min_steps else
+              f"epochs={a.epochs} patience={a.patience} (epochs)")
+    print(f"  Budget   : {budget}")
+    print(f"  Optim    : AdamW lr={a.lr} weight_decay={a.weight_decay} batch={a.batch_size} "
+          f"grad_clip={a.grad_clip}")
+    print(f"  LR sched : ReduceLROnPlateau(val_loss) factor={a.lr_factor} "
+          f"patience={a.lr_patience if a.lr_patience_steps is None else str(a.lr_patience_steps) + ' steps'} "
+          f"min_lr=1e-6")
+    print(f"  Loss     : CE label_smoothing={a.label_smoothing}  monitor={a.monitor}")
     print(f"  Online   : mixup a={a.mixup_alpha}  gauss={a.gauss_std}  |  "
           f"eval={a.eval_ckpt} TTA={a.tta}  ensemble={not a.no_ensemble}")
+    seed = f"override {a.seed} (+run)" if a.seed is not None else \
+        f"from split file ({meta0['seed']}, deterministic={meta0.get('deterministic')})"
+    print(f"  Seed     : {seed}")
+    print(f"  Speed    : fast(TF32+cudnn.benchmark)={a.fast}  amp(bf16)={a.amp}  "
+          f"loader={'DataLoader (CPU)' if a.cpu_loader else 'on device'}")
+    hist = " -> ".join(f"{h['step']}{h.get('params', {})}" for h in meta0.get("history", []))
+    print(f"  Data hist: {hist}")
     print(f"  Device   : {a.device}   ->  {out}")
     exp_name = a.exp_name or out.name
     if a.tracker != "none":
@@ -269,6 +338,10 @@ def main():
     tracker.log_params({"ckpt": a.eval_ckpt, "tta": a.tta, "ensemble": not a.no_ensemble},
                        prefix="eval.")
     tracker.log_params({"seed_override": a.seed, "device": a.device, "out_dir": str(out)})
+    tracker.log_params({"max_steps": a.max_steps, "patience_steps": a.patience_steps,
+                        "lr_patience_steps": a.lr_patience_steps, "min_steps": a.min_steps,
+                        "fast": a.fast, "amp": a.amp, "cpu_loader": a.cpu_loader},
+                       prefix="train.")
     tracker.log_asset(out / "config.json")
     tracker.log_asset(data_dir / "manifest.json", "data_manifest.json")
     runs_per_subject = {s: sum(int(f.parent.name[1:]) == s for f in files) for s in subjects}

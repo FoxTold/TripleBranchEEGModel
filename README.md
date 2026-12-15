@@ -274,11 +274,11 @@ original script.
   (`meta["np_rng_after_augment"]`), and `train.py` restores it, so the mixup draws
   match the original single-process script. `train.py --seed N` overrides the seed
   and skips this restore.
-- **Euclidean Alignment.** EA defaults to `--ea_clip absolute`, as in the original
-  code, so that earlier results can be reproduced. With this setting the eigenvalue
-  floor is a fixed 1e-10. The GDF data is in volts, so this floor clips almost all
-  eigenvalues and EA does not actually whiten. `--ea_clip relative` makes EA behave
-  as defined.
+- **Euclidean Alignment.** EA defaults to `--ea_clip relative` (floor = 1e-12 x the
+  largest eigenvalue), i.e. EA as defined. The old default, `--ea_clip absolute`,
+  used a fixed 1e-10 floor; the GDF data is in volts, so it clipped 21 of 22
+  eigenvalues and EA did not actually whiten. Data made before the fix (`data/pre`,
+  `cs4`, `cs4_aug`) used the old setting; pass `--ea_clip absolute` to reproduce it.
 
 ## Repository layout
 

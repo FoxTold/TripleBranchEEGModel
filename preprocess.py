@@ -17,8 +17,8 @@ Chain (per session, over all of its trials — label-free):
 
 Examples:
     python preprocess.py
-    python preprocess.py --subjects 1 2 --ea_clip relative \
-        --out_dir data/preprocessed/2a_relEA
+    python preprocess.py --subjects 1 2 --ea_clip absolute \
+        --out_dir data/preprocessed/2a_absEA
 """
 
 import argparse
@@ -49,9 +49,10 @@ def parse_args():
     p.add_argument("--bp_lo", type=float, default=4.0)
     p.add_argument("--bp_hi", type=float, default=40.0)
     p.add_argument("--no_align", action="store_true", help="skip Euclidean Alignment")
-    p.add_argument("--ea_clip", default="absolute", choices=["absolute", "relative"],
-                   help="EA eigenvalue floor; 'absolute' = original (does not whiten "
-                        "volt-scale data), 'relative' = EA as defined")
+    p.add_argument("--ea_clip", default="relative", choices=["absolute", "relative"],
+                   help="EA eigenvalue floor; 'relative' (default) = EA as defined, "
+                        "'absolute' = old behaviour (floor 1e-10 clips 21/22 eigenvalues of "
+                        "volt-scale data, so EA does not whiten; only to reproduce old runs)")
     p.add_argument("--norm_mode", default="global", choices=["global", "channel", "none"])
     p.add_argument("--overwrite", action="store_true")
     return p.parse_args()
